@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: medistream-postgres
+    environment:
+      POSTGRES_USER: medistream
+      POSTGRES_PASSWORD: medistream
+      POSTGRES_DB: medistream
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U medistream" ]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: medistream-chromadb
+    ports:
+      - "8100:8000"
+    volumes:
+      - chromadata:/chroma/chroma
+    environment:
+      - IS_PERSISTENT=TRUE
+  # Phoenix (Observability) — requires large image download; run separately if needed:
+  # docker run -p 6006:6006 arizephoenix/phoenix:latest
+  # phoenix:
+  #   image: arizephoenix/phoenix:latest
+  #   container_name: medistream-phoenix
+  #   ports:
+  #     - "6006:6006"
+
+volumes:
+  pgdata:
+  chromadata:
