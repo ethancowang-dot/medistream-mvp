@@ -25,13 +25,11 @@ services:
       - chromadata:/chroma/chroma
     environment:
       - IS_PERSISTENT=TRUE
-  # Phoenix (Observability) — requires large image download; run separately if needed:
-  # docker run -p 6006:6006 arizephoenix/phoenix:latest
-  # phoenix:
-  #   image: arizephoenix/phoenix:latest
-  #   container_name: medistream-phoenix
-  #   ports:
-  #     - "6006:6006"
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    container_name: medistream-phoenix
+    ports:
+      - "6006:6006"
 
 volumes:
   pgdata:

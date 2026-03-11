@@ -115,17 +115,65 @@ class MedicalNERDataset(Dataset):
         }
 
 
+# ── Lab test & procedure terms ──────────────────────────────────────────────
+# Dynamically loads real clinical vocabulary from MIMIC-IV Demo when available;
+# falls back to a curated static list otherwise.
+
+_FALLBACK_LAB_TERMS = [
+    "CBC", "complete blood count", "lipid panel", "hemoglobin A1c", "HbA1c",
+    "basic metabolic panel", "BMP", "comprehensive metabolic panel", "CMP",
+    "urinalysis", "thyroid stimulating hormone", "TSH", "PT/INR",
+    "liver function tests", "LFTs", "kidney function panel", "eGFR",
+    "ferritin", "iron studies", "vitamin D level", "coagulation panel",
+    "blood culture", "urine culture", "C-reactive protein", "CRP",
+    "erythrocyte sedimentation rate", "ESR", "troponin", "BNP",
+    "fasting glucose", "blood glucose", "serum creatinine",
+]
+
+_FALLBACK_PROCEDURE_TERMS = [
+    "electrocardiogram", "ECG", "EKG", "echocardiogram", "chest X-ray",
+    "CT scan of the chest", "MRI of the lumbar spine", "colonoscopy",
+    "upper endoscopy", "pulmonary function test", "spirometry",
+    "stress test", "cardiac catheterization", "bone density scan",
+    "mammography", "Pap smear", "skin biopsy", "lumbar puncture",
+]
+
+
+def _load_terms() -> tuple[list[str], list[str]]:
+    """Load lab/procedure terms from MIMIC-IV Demo if available."""
+    try:
+        from src.data.ingest_mimic_demo import extract_frequent_lab_names, extract_procedure_terms
+        labs = extract_frequent_lab_names(top_n=80)
+        procs = extract_procedure_terms(max_terms=100)
+        if labs and procs:
+            # Merge with fallback to ensure coverage of common abbreviations
+            lab_set = list(dict.fromkeys(labs + _FALLBACK_LAB_TERMS))
+            proc_set = list(dict.fromkeys(procs + _FALLBACK_PROCEDURE_TERMS))
+            return lab_set, proc_set
+    except Exception:
+        pass
+    return _FALLBACK_LAB_TERMS, _FALLBACK_PROCEDURE_TERMS
+
+
+# Lazy-loaded on first use
+LAB_TEST_TERMS, PROCEDURE_TERMS = _load_terms()
+
+
 def generate_training_data_from_synthea() -> list[dict]:
     """Generate NER training data from Synthea structured data.
 
-    Creates labeled examples by:
-    1. Getting condition/medication descriptions from the database
-    2. Constructing sentences and labeling the entities
+    Improvements over v1:
+    1. Conditions → DISEASE
+    2. Medications → MEDICATION  (from DB)
+    3. Encounter.description → PROCEDURE  (from DB)
+    4. Curated LAB_TEST_TERMS → LAB_TEST
+    5. Multi-entity boundary sentences → teaches model where one entity ends
+       and another begins (the key fix for the Metformin/CBC confusion)
 
     Returns:
         List of training examples with tokens and BIO labels.
     """
-    from src.data.models import Condition, Medication
+    from src.data.models import Condition, Encounter, Medication
     from src.database import get_session_factory
 
     SessionFactory = get_session_factory()
@@ -134,49 +182,200 @@ def generate_training_data_from_synthea() -> list[dict]:
     training_data = []
 
     try:
-        # Get unique conditions
+        # ── 1. DISEASE from conditions ──────────────────────────────────────
         conditions = session.query(Condition.description).distinct().limit(200).all()
-        for (desc,) in conditions:
-            if not desc:
-                continue
-            # Simple template-based sentence generation
-            templates = [
-                f"Patient was diagnosed with {desc}",
-                f"History of {desc} noted",
-                f"Assessment reveals {desc}",
-                f"Chief complaint: {desc}",
-            ]
-            for template in templates:
-                tokens, labels = _label_entity_in_sentence(template, desc, "DISEASE")
-                if tokens:
-                    training_data.append({"tokens": tokens, "labels": labels})
+        condition_list = [d for (d,) in conditions if d]
 
-        # Get unique medications
+        disease_templates = [
+            "Patient was diagnosed with {e}",
+            "History of {e} noted in chart",
+            "Assessment reveals {e}",
+            "Chief complaint related to {e}",
+            "Known history of {e}",
+            "Patient has {e} which is currently managed",
+        ]
+        for desc in condition_list:
+            for tmpl in disease_templates:
+                toks, lbls = _label_entity_in_sentence(tmpl.format(e=desc), desc, "DISEASE")
+                if toks:
+                    training_data.append({"tokens": toks, "labels": lbls})
+
+        # ── 2. MEDICATION from medications ──────────────────────────────────
         medications = session.query(Medication.description).distinct().limit(200).all()
-        for (desc,) in medications:
-            if not desc:
-                continue
-            templates = [
-                f"Prescribed {desc} for treatment",
-                f"Currently taking {desc}",
-                f"Started on {desc} therapy",
-            ]
-            for template in templates:
-                tokens, labels = _label_entity_in_sentence(template, desc, "MEDICATION")
-                if tokens:
-                    training_data.append({"tokens": tokens, "labels": labels})
+        med_list = [d for (d,) in medications if d]
 
-        print(f"✅ Generated {len(training_data)} training examples")
+        med_templates = [
+            "Prescribed {e} for treatment",
+            "Currently taking {e}",
+            "Started on {e} therapy",
+            "Patient is on {e}",
+            "Continue {e} as directed",
+            "Discontinue {e} due to side effects",
+        ]
+        for desc in med_list:
+            for tmpl in med_templates:
+                toks, lbls = _label_entity_in_sentence(tmpl.format(e=desc), desc, "MEDICATION")
+                if toks:
+                    training_data.append({"tokens": toks, "labels": lbls})
+
+        # ── 3. PROCEDURE from encounter descriptions ─────────────────────────
+        enc_descs = (
+            session.query(Encounter.description)
+            .filter(Encounter.description.isnot(None))
+            .distinct()
+            .limit(150)
+            .all()
+        )
+        proc_list = [d for (d,) in enc_descs if d] + PROCEDURE_TERMS
+
+        proc_templates = [
+            "Patient underwent {e}",
+            "{e} performed during this visit",
+            "Ordered {e} for further evaluation",
+            "Results of {e} reviewed with patient",
+            "Scheduled for {e} next week",
+        ]
+        for desc in proc_list:
+            for tmpl in proc_templates:
+                toks, lbls = _label_entity_in_sentence(tmpl.format(e=desc), desc, "PROCEDURE")
+                if toks:
+                    training_data.append({"tokens": toks, "labels": lbls})
+
+        # ── 4. LAB_TEST from curated terms ───────────────────────────────────
+        lab_templates = [
+            "{e} ordered today",
+            "Results of {e} reviewed",
+            "{e} within normal limits",
+            "Abnormal {e} noted",
+            "Repeat {e} in 3 months",
+            "{e} pending",
+        ]
+        for lab in LAB_TEST_TERMS:
+            for tmpl in lab_templates:
+                toks, lbls = _label_entity_in_sentence(tmpl.format(e=lab), lab, "LAB_TEST")
+                if toks:
+                    training_data.append({"tokens": toks, "labels": lbls})
+
+        # ── 5. BOUNDARY SENTENCES — the most important fix ──────────────────
+        # These teach the model that entities end at punctuation/conjunctions
+        boundary_data = _generate_boundary_sentences(
+            condition_list[:50], med_list[:50]
+        )
+        training_data.extend(boundary_data)
+
+        print(f"✅ Generated {len(training_data)} training examples "
+              f"(diseases: {len(condition_list)*len(disease_templates)}, "
+              f"medications: {len(med_list)*len(med_templates)}, "
+              f"procedures: {len(proc_list)*len(proc_templates)}, "
+              f"lab tests: {len(LAB_TEST_TERMS)*len(lab_templates)}, "
+              f"boundary: {len(boundary_data)})")
         return training_data
 
     finally:
         session.close()
 
 
+def _generate_boundary_sentences(
+    conditions: list[str], medications: list[str]
+) -> list[dict]:
+    """Generate multi-entity sentences to teach the model entity BOUNDARIES.
+
+    This is the key fix for confusing 'Metformin 500mg. CBC and lipid panel'
+    as a single MEDICATION. The model needs to see many examples where:
+    - A medication ends at a period
+    - A lab test starts immediately after
+    """
+    import random
+    random.seed(42)
+
+    boundary_data = []
+
+    # Cross-entity templates: MED + LAB_TEST in same sentence
+    for med in medications[:30]:
+        for lab in LAB_TEST_TERMS[:10]:
+            pairs = [
+                # The crucial pattern: med ends with period, lab starts next
+                (
+                    f"Prescribed {med}. {lab} ordered to monitor response.",
+                    [(med, "MEDICATION"), (lab, "LAB_TEST")],
+                ),
+                (
+                    f"Continue {med} and obtain {lab}.",
+                    [(med, "MEDICATION"), (lab, "LAB_TEST")],
+                ),
+                (
+                    f"Patient taking {med}; {lab} results pending.",
+                    [(med, "MEDICATION"), (lab, "LAB_TEST")],
+                ),
+            ]
+            for sentence, entities in pairs:
+                toks, lbls = _label_multiple_entities(sentence, entities)
+                if toks:
+                    boundary_data.append({"tokens": toks, "labels": lbls})
+
+    # DISEASE + LAB_TEST
+    for cond in conditions[:20]:
+        for lab in LAB_TEST_TERMS[:5]:
+            sentence = f"Patient with {cond}. {lab} ordered for workup."
+            toks, lbls = _label_multiple_entities(
+                sentence, [(cond, "DISEASE"), (lab, "LAB_TEST")]
+            )
+            if toks:
+                boundary_data.append({"tokens": toks, "labels": lbls})
+
+    # DISEASE + MEDICATION + LAB_TEST (3-entity)
+    for cond in conditions[:10]:
+        for med in medications[:5]:
+            lab = random.choice(LAB_TEST_TERMS)
+            sentence = (
+                f"Patient diagnosed with {cond}, started on {med}. "
+                f"{lab} ordered for baseline."
+            )
+            toks, lbls = _label_multiple_entities(
+                sentence,
+                [(cond, "DISEASE"), (med, "MEDICATION"), (lab, "LAB_TEST")],
+            )
+            if toks:
+                boundary_data.append({"tokens": toks, "labels": lbls})
+
+    return boundary_data
+
+
+def _label_multiple_entities(
+    sentence: str, entities: list[tuple[str, str]]
+) -> tuple[list[str], list[str]]:
+    """Label multiple entities in one sentence using BIO scheme.
+
+    Args:
+        sentence: Full sentence.
+        entities: List of (entity_text, entity_type) tuples, in order of
+                  appearance in the sentence.
+    """
+    tokens = sentence.split()
+    labels = ["O"] * len(tokens)
+    lower_tokens = [t.lower().strip(".,;:") for t in tokens]
+
+    for entity_text, entity_type in entities:
+        entity_tokens = entity_text.split()
+        lower_entity = [t.lower().strip(".,;:") for t in entity_tokens]
+        elen = len(lower_entity)
+
+        for i in range(len(lower_tokens) - elen + 1):
+            if lower_tokens[i: i + elen] == lower_entity:
+                # Only label if not already labeled (avoid overwrite)
+                if all(labels[i + j] == "O" for j in range(elen)):
+                    labels[i] = f"B-{entity_type}"
+                    for j in range(1, elen):
+                        labels[i + j] = f"I-{entity_type}"
+                break
+
+    return tokens, labels
+
+
 def _label_entity_in_sentence(
     sentence: str, entity: str, entity_type: str
 ) -> tuple[list[str], list[str]]:
-    """Label an entity within a sentence using BIO scheme.
+    """Label a single entity within a sentence using BIO scheme.
 
     Args:
         sentence: Full sentence.
